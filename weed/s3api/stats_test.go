@@ -21,7 +21,7 @@ func TestTrackAuditFallbackForDirectWriteHeader(t *testing.T) {
 		captured = r
 		w.WriteHeader(http.StatusOK)
 	}
-	wrapped := track(handler, "GET")
+	wrapped := (&S3ApiServer{}).track(handler, "GET")
 	wrapped(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/bucket/object", nil))
 
 	if assert.NotNil(t, captured, "handler must have been invoked") {
@@ -41,7 +41,7 @@ func TestTrackAuditSkipsFallbackWhenHandlerEmits(t *testing.T) {
 		s3err.PostLog(r, http.StatusOK, s3err.ErrNone)
 		w.WriteHeader(http.StatusOK)
 	}
-	wrapped := track(handler, "PUT")
+	wrapped := (&S3ApiServer{}).track(handler, "PUT")
 	wrapped(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/bucket/object", nil))
 
 	if assert.NotNil(t, captured) {
