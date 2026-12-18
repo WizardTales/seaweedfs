@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,19 +16,22 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-func track(f http.HandlerFunc, action string) http.HandlerFunc {
+func (s3a *S3ApiServer) track(f http.HandlerFunc, action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		inFlightGauge := stats_collect.S3InFlightRequestsGauge.WithLabelValues(action)
 		inFlightGauge.Inc()
 		defer inFlightGauge.Dec()
 
 		bucket, _ := s3_constants.GetBucketAndObject(r)
+		label := &bucketLabel{bucket: bucket, exists: s3a.bucketKnownToExist}
+		r = r.WithContext(context.WithValue(r.Context(), bucketLabelKey{}, label))
 		w.Header().Set("Server", "SeaweedFS "+version.VERSION)
 		recorder := stats_collect.NewStatusResponseWriter(w)
 		// Attach an audit-tracking flag to the request so handlers that call
@@ -51,33 +55,93 @@ func track(f http.HandlerFunc, action string) http.HandlerFunc {
 			// %q keeps requester- and key-supplied bytes (e.g. newlines) on one line
 			glog.Infof("%q %s %q %d %s", requester, r.Method, r.URL.Path, recorder.Status, elapsed)
 		}
-		if recorder.Status == http.StatusForbidden {
-			bucket = ""
+		// Denied requests stay unlabelled, without looking the bucket up.
+		bucket = ""
+		if recorder.Status != http.StatusForbidden {
+			bucket = label.get()
 		}
 		stats_collect.S3RequestHistogram.WithLabelValues(action, bucket).Observe(elapsed.Seconds())
 		stats_collect.S3RequestCounter.WithLabelValues(action, strconv.Itoa(recorder.Status), bucket).Inc()
-		stats_collect.RecordBucketActiveTime(bucket)
+		recordBucketActive(bucket)
 		if !s3err.AuditAlreadyLogged(r) {
 			s3err.PostLog(r, recorder.Status, s3err.ErrNone)
 		}
 	}
 }
 
+// bucketLabelKey carries the request's *bucketLabel from track to the
+// handlers, which record traffic and time-to-first-byte under the same label.
+type bucketLabelKey struct{}
+
+// bucketLabel is the bucket label of one request's metrics. Every name in a
+// request path would otherwise become a series of its own: scanners probing
+// /login, /api or /_next would each add per-bucket series, and counters are
+// never dropped. The label is therefore the bucket only once the gateway
+// knows the bucket exists, and empty otherwise.
+type bucketLabel struct {
+	bucket string
+	exists func(bucket string) bool
+	once   sync.Once
+	label  string
+}
+
+func (b *bucketLabel) get() string {
+	b.once.Do(func() {
+		if b.bucket != "" && b.exists != nil && b.exists(b.bucket) {
+			b.label = b.bucket
+		}
+	})
+	return b.label
+}
+
+// metricsBucket returns the bucket label for r's metrics; a request that did
+// not come through track has none.
+func metricsBucket(r *http.Request) string {
+	if label, ok := r.Context().Value(bucketLabelKey{}).(*bucketLabel); ok {
+		return label.get()
+	}
+	return ""
+}
+
+// bucketKnownToExist reports whether bucket exists, through the bucket config
+// cache: a cached bucket costs no lookup, a name that cannot be a bucket is
+// never looked up, and any other name is looked up once and then answered from
+// the positive or negative cache.
+func (s3a *S3ApiServer) bucketKnownToExist(bucket string) bool {
+	if bucket == "" || s3a.bucketConfigCache == nil {
+		return false
+	}
+	if _, found := s3a.bucketConfigCache.Get(bucket); found {
+		return true
+	}
+	if !isASCIIBucketName(bucket) || s3bucket.VerifyS3BucketName(bucket) != nil {
+		return false
+	}
+	_, errCode := s3a.getBucketConfig(bucket)
+	return errCode == s3err.ErrNone
+}
+
+func recordBucketActive(bucket string) {
+	if bucket != "" {
+		stats_collect.RecordBucketActiveTime(bucket)
+	}
+}
+
 func TimeToFirstByte(action string, start time.Time, r *http.Request) {
-	bucket, _ := s3_constants.GetBucketAndObject(r)
+	bucket := metricsBucket(r)
 	stats_collect.S3TimeToFirstByteHistogram.WithLabelValues(action, bucket).Observe(float64(time.Since(start).Milliseconds()))
-	stats_collect.RecordBucketActiveTime(bucket)
+	recordBucketActive(bucket)
 }
 
 func BucketTrafficReceived(bytesReceived int64, r *http.Request) {
-	bucket, _ := s3_constants.GetBucketAndObject(r)
-	stats_collect.RecordBucketActiveTime(bucket)
+	bucket := metricsBucket(r)
+	recordBucketActive(bucket)
 	stats_collect.S3BucketTrafficReceivedBytesCounter.WithLabelValues(bucket).Add(float64(bytesReceived))
 }
 
 func BucketTrafficSent(bytesTransferred int64, r *http.Request) {
-	bucket, _ := s3_constants.GetBucketAndObject(r)
-	stats_collect.RecordBucketActiveTime(bucket)
+	bucket := metricsBucket(r)
+	recordBucketActive(bucket)
 	stats_collect.S3BucketTrafficSentBytesCounter.WithLabelValues(bucket).Add(float64(bytesTransferred))
 }
 
@@ -101,8 +165,7 @@ func readAbortedCause(ctx context.Context, err error) string {
 // BucketReadAborted counts a read whose status line was already sent, so the
 // request counter records it as a success.
 func BucketReadAborted(err error, r *http.Request) {
-	bucket, _ := s3_constants.GetBucketAndObject(r)
-	stats_collect.S3ReadAbortedCounter.WithLabelValues(bucket, readAbortedCause(r.Context(), err)).Inc()
+	stats_collect.S3ReadAbortedCounter.WithLabelValues(metricsBucket(r), readAbortedCause(r.Context(), err)).Inc()
 }
 
 // putStages times one object write's stages for S3PutStageHistogram.

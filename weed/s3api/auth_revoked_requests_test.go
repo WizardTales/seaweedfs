@@ -428,7 +428,7 @@ func TestAbortRevokedHTTP2DownloadBlockedWriting(t *testing.T) {
 		}
 	}
 	router := mux.NewRouter()
-	router.Methods(http.MethodGet).Path("/{bucket}/{object:.+}").HandlerFunc(track(iam.Auth(writeUntilError, s3_constants.ACTION_READ), "GET"))
+	router.Methods(http.MethodGet).Path("/{bucket}/{object:.+}").HandlerFunc((&S3ApiServer{}).track(iam.Auth(writeUntilError, s3_constants.ACTION_READ), "GET"))
 	server := httptest.NewUnstartedServer(router)
 	server.EnableHTTP2 = true
 	server.Config.ConnContext = util.ConnContext

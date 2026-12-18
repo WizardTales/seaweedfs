@@ -36,7 +36,7 @@ func TestTrackAuditFallbackForDirectWriteHeader(t *testing.T) {
 		captured = r
 		w.WriteHeader(http.StatusOK)
 	}
-	wrapped := track(handler, "GET")
+	wrapped := (&S3ApiServer{}).track(handler, "GET")
 	wrapped(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/bucket/object", nil))
 
 	if assert.NotNil(t, captured, "handler must have been invoked") {
@@ -56,7 +56,7 @@ func TestTrackAuditSkipsFallbackWhenHandlerEmits(t *testing.T) {
 		s3err.PostLog(r, http.StatusOK, s3err.ErrNone)
 		w.WriteHeader(http.StatusOK)
 	}
-	wrapped := track(handler, "PUT")
+	wrapped := (&S3ApiServer{}).track(handler, "PUT")
 	wrapped(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/bucket/object", nil))
 
 	if assert.NotNil(t, captured) {
@@ -150,7 +150,7 @@ func TestTrackTimesBodyReadsBeforeTheWrite(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}
 	body := slowReader{Reader: bytes.NewReader([]byte("1234")), delay: 10 * time.Millisecond}
-	track(handler, "PUT")(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/bucket/object", body))
+	(&S3ApiServer{}).track(handler, "PUT")(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/bucket/object", body))
 	assert.GreaterOrEqual(t, readBeforeWrite, 10*time.Millisecond)
 }
 
@@ -167,7 +167,7 @@ func TestPutStagesRecordBodyReadOncePerRequest(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}
 	body := slowReader{Reader: bytes.NewReader([]byte("123456789012")), delay: 10 * time.Millisecond}
-	track(handler, "PUT")(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/bucket/archive.zip", body))
+	(&S3ApiServer{}).track(handler, "PUT")(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/bucket/archive.zip", body))
 	after, sumAfter := putStageSamples(t, "PutObject", "body_read")
 	uploadsAfter, _ := putStageSamples(t, "PutObject", "storage")
 	assert.Equal(t, before+1, after)
@@ -194,7 +194,7 @@ func TestPutStagesRecordNothingBeforeUpload(t *testing.T) {
 		newPutStages(r).record()
 		w.WriteHeader(http.StatusBadRequest)
 	}
-	track(handler, "PUT")(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/bucket/object", bytes.NewReader([]byte("1234"))))
+	(&S3ApiServer{}).track(handler, "PUT")(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/bucket/object", bytes.NewReader([]byte("1234"))))
 	after, _ := putStageSamples(t, "PutObject", "body_read")
 	assert.Equal(t, before, after)
 }
@@ -203,7 +203,7 @@ func TestBucketReadAbortedCountsByCause(t *testing.T) {
 	const bucket = "read-aborted-bkt"
 	newReq := func(ctx context.Context) *http.Request {
 		r := httptest.NewRequest(http.MethodGet, "/"+bucket+"/obj", nil).WithContext(ctx)
-		return mux.SetURLVars(r, map[string]string{"bucket": bucket, "object": "obj"})
+		return withKnownBucket(mux.SetURLVars(r, map[string]string{"bucket": bucket, "object": "obj"}), bucket)
 	}
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()

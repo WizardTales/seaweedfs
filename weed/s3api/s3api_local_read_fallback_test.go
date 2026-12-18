@@ -399,7 +399,7 @@ func TestS3ReadFailingAfterCommitCountsAbortedRead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	r := httptest.NewRequest(http.MethodGet, "/"+bucket+"/obj.bin", nil).WithContext(ctx)
-	r = mux.SetURLVars(r, map[string]string{"bucket": bucket, "object": "obj.bin"})
+	r = withKnownBucket(mux.SetURLVars(r, map[string]string{"bucket": bucket, "object": "obj.bin"}), bucket)
 	w := httptest.NewRecorder()
 
 	err := s3a.streamFromVolumeServers(w, r, entry, "", bucket, "obj.bin", "")
@@ -438,7 +438,7 @@ func TestS3InlineReadFailingWriteCountsAbortedRead(t *testing.T) {
 		if rangeHeader != "" {
 			r.Header.Set("Range", rangeHeader)
 		}
-		r = mux.SetURLVars(r, map[string]string{"bucket": bucket, "object": "obj.bin"})
+		r = withKnownBucket(mux.SetURLVars(r, map[string]string{"bucket": bucket, "object": "obj.bin"}), bucket)
 		w := failingResponseWriter{ResponseRecorder: httptest.NewRecorder(), err: errors.New("write: connection reset by peer")}
 
 		err := s3a.streamFromVolumeServers(w, r, entry, "", bucket, "obj.bin", "")
